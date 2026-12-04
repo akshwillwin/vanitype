@@ -82,6 +82,40 @@ export const similarity = (a, b) => {
   return len ? 1 - levenshtein(a, b) / len : 1;
 };
 
+// Jaro-Winkler similarity (0..1). Kinder than Levenshtein to recogniser
+// spellings that keep the start of a word ("sunlit" for "sunlight").
+export function jaroWinkler(a, b) {
+  const A = Array.from(a || ''), B = Array.from(b || '');
+  if (!A.length && !B.length) return 1;
+  if (!A.length || !B.length) return 0;
+  const win = Math.max(0, Math.floor(Math.max(A.length, B.length) / 2) - 1);
+  const aHit = new Array(A.length).fill(false), bHit = new Array(B.length).fill(false);
+  let m = 0;
+  for (let i = 0; i < A.length; i++) {
+    for (let j = Math.max(0, i - win); j < Math.min(B.length, i + win + 1); j++) {
+      if (bHit[j] || A[i] !== B[j]) continue;
+      aHit[i] = bHit[j] = true; m++; break;
+    }
+  }
+  if (!m) return 0;
+  let half = 0, k = 0;
+  for (let i = 0; i < A.length; i++) {
+    if (!aHit[i]) continue;
+    while (!bHit[k]) k++;
+    if (A[i] !== B[k]) half++;
+    k++;
+  }
+  const jaro = (m / A.length + m / B.length + (m - half / 2) / m) / 3;
+  let prefix = 0;
+  while (prefix < 4 && prefix < A.length && prefix < B.length && A[prefix] === B[prefix]) prefix++;
+  return jaro + prefix * 0.1 * (1 - jaro);
+}
+
+// The fuzzy score the reading pointer uses to keep track of where the student
+// is: the better of Levenshtein similarity and Jaro-Winkler.
+export const FUZZY_THRESHOLD = 0.7;
+export const fuzzy = (a, b) => (a === b ? 1 : Math.max(similarity(a, b), jaroWinkler(a, b)));
+
 // Accent-tolerant phonetic key for English: merges sounds that Indian English
 // speakers and recognisers commonly swap (v/w, th/t/d, z/j, ph/f, sh/s…).
 export function phoneticKey(w) {
