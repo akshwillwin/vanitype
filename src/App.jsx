@@ -198,7 +198,13 @@ export default function App() {
   // Live results arrive many times a second; handle at most one per frame.
   H.current.onInterim = (words) => {
     const s = S.current;
-    if (!s || s.ended || s.hintMuted || (!s.demo && isSpeaking())) return;
+    if (!s || s.ended) return;
+    if (s.hintMuted || (!s.demo && isSpeaking())) {
+      // nothing to hear while we talk, but an empty result still means the
+      // utterance in progress was dropped: let the engine forget it
+      if (!words.length) { s.interimActive = false; s.liveWords = []; s.al.interim([], Date.now()); }
+      return;
+    }
     const now = Date.now();
     if (words.length) { if (!s.first) s.first = now; s.interimAt = now; levelRef.current = Math.max(levelRef.current, 0.75); }
     s.interimActive = words.length > 0;
