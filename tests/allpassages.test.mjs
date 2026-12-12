@@ -32,3 +32,4 @@ for (const p of PASSAGES) {
   console.log(`${ok?'OK  ':'BAD '} ${p.id.padEnd(16)} words=${String(toks.length).padStart(3)} stumbles=[${stumbles.map(j=>toks[j].norm).join(', ')}] acc=${s.accuracy}% quiz=${qok}/${qn}`);
 }
 console.log(bad ? `\n${bad} problems` : '\nALL PASSAGES OK');
+process.exitCode = bad ? 1 : 0;

@@ -1,14 +1,17 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
-import { AlertTriangle, ArrowLeft, BarChart3, BookOpen, FilePlus2, Info, Mic, RotateCcw, Settings2, Sparkles, Square, Wand2 } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, BarChart3, BookOpen, FilePlus2, Headphones, Info, Mic, RotateCcw, Settings2, Sparkles, Square, Users, Wand2, X } from 'lucide-react';
 import { BANDS, NATIVE_DICT, PASSAGES } from './data/passages.js';
 import { DICT, GLOBAL_ALTS } from './data/dictionary.js';
 import { STOPWORDS, isLatin, syllabify, tokenize, wordCount } from './lib/text.js';
 import { Aligner } from './lib/aligner.js';
-import { Recognizer, micErrorMessage, speechSupported } from './lib/recognizer.js';
+import { Recognizer, installLocal, localStatus, micErrorMessage, preferLocal, speechSupported } from './lib/recognizer.js';
+import { ANDROID, IOS, bluetoothMicInUse, closeMic, micTrack, openMic, takeVoiceOnset, voiceMs, wantMic, wantTrackInput } from './lib/mic.js';
 import { pickDemoStumbles, runDemo } from './lib/demo.js';
-import { getVoices, hasVoiceFor, isSpeaking, pickStudentVoice, primeSpeech, softBuzz, softChime, speak, stopSpeaking, unlockAudio } from './lib/audio.js';
+import { canSpeak, cloudVoiceFor, getVoices, hasVoiceFor, isSpeaking, pickStudentVoice, primeCloud, primeSpeech, softBuzz, softChime, speak, stopSpeaking, unlockAudio } from './lib/audio.js';
 import { LANGS, SR_LANG, langName } from './lib/i18n.js';
 import * as store from './lib/store.js';
+import { addStudent, removeStudent } from './lib/classroom.js';
+import { wcpm as calcWcpm } from './lib/fluency.js';
 import { lookupEnglish, translateWord } from './lib/online.js';
 import HintCard from './components/HintCard.jsx';
 import Waveform, { useMicLevel } from './components/Waveform.jsx';
@@ -16,9 +19,12 @@ import Quiz from './components/Quiz.jsx';
 import Results from './components/Results.jsx';
 import { AboutPanel, LibraryPanel, NcertImporter, ProgressPanel, SettingsPanel } from './components/Panels.jsx';
 import Landing from './components/Landing.jsx';
+import ClassPanel from './components/ClassPanel.jsx';
 import { BadgeLogo } from './components/Brand.jsx';
+import DebugHud, { DEBUG, sample } from './components/DebugHud.jsx';
 
-const DEFAULTS = { hintLang: 'hi', mode: 'full', accent: 'indian', strictness: 'standard', quizOwn: true, stallSec: 6.5, sound: true, showHeard: true, demoVoice: true, band: '6-8', passageId: 'c7-photo' };
+const VOICE_LANGS = [['hi', 'Hindi'], ['kn', 'Kannada'], ['ta', 'Tamil'], ['te', 'Telugu'], ['bn', 'Bengali'], ['mr', 'Marathi'], ['gu', 'Gujarati']];
+const DEFAULTS = { hintLang: 'hi', mode: 'full', accent: 'indian', strictness: 'standard', quizOwn: true, stallSec: 6.5, engine: 'auto', sound: true, showHeard: true, demoVoice: true, band: '6-8', passageId: 'c7-photo' };
 const EMBEDDED = (() => { try { return window.self !== window.top; } catch { return true; } })();
 // Opened straight from a file (or plain http): Chrome cannot remember mic permission.
 const NO_PERSIST_MIC = (() => { try { return location.protocol === 'file:' || (!window.isSecureContext && !/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname)); } catch { return false; } })();
@@ -41,6 +47,22 @@ function buildTokens(p) {
     const isName = !entry && isLatin(n) && n !== 'i' && (KNOWN_NAMES.has(n) || (!sentenceStart && /^[A-Z]/.test(word) && !STOPWORDS.has(n)));
     return { ...tk, isStop: STOPWORDS.has(n), isDict: !!entry, isName, tricky: !!entry || auto, alts };
   });
+}
+
+// Words the on-device recogniser should expect, to bias it towards this
+// passage. Names are boosted most (recognisers mangle Indian names). The tricky
+// words being taught are never boosted: a misreading must still come through
+// as heard. Strict mode biases names only.
+function biasPhrases(tokens, strict) {
+  const out = new Map();
+  tokens.forEach((t) => {
+    const w = t.display.replace(/[^\p{L}\p{M}\p{N}'’-]/gu, '');
+    const key = w.toLowerCase();
+    if (!w || t.isStop || t.tricky || out.has(key)) return;
+    if (t.isName) out.set(key, { phrase: w, boost: 2.5 });
+    else if (!strict && Array.from(t.norm).length >= 5) out.set(key, { phrase: w, boost: 1 });
+  });
+  return [...out.values()].slice(0, 80);
 }
 
 // The passage text. Memoised: it redraws only when reading progress changes,
@@ -83,8 +105,12 @@ function LiveStats({ sessionRef, phase, mode }) {
 export default function App() {
   const [data, setData] = useState(() => store.load());
   const settings = { ...DEFAULTS, ...data.settings };
+  preferLocal(settings.engine !== 'cloud'); // the quiz's recogniser follows it too
   const setSettings = useCallback((patch) => setData((d) => { const n = { ...d, settings: { ...DEFAULTS, ...d.settings, ...patch } }; store.save(n); return n; }), []);
   const customs = data.customs || [];
+  const students = data.students || [];
+  const student = students.find((x) => x.id === data.activeStudent) || null;
+  const updateData = useCallback((fn) => setData((d) => { const n = fn(d); store.save(n); return n; }), []);
   const allPassages = useMemo(() => [...PASSAGES, ...customs], [customs]);
   const passage = allPassages.find((p) => p.id === settings.passageId) || PASSAGES.find((p) => p.id === 'c7-photo');
   const band = settings.band;
@@ -105,6 +131,13 @@ export default function App() {
   const [heard, setHeard] = useState({ final: '', interim: '' });
   const [micState, setMicState] = useState('idle');
   const [micError, setMicError] = useState('');
+  // a Bluetooth headset mic is in use (AirPods...): suggest the built-in one
+  const [btMic, setBtMic] = useState(false);
+  const [btTipHidden, setBtTipHidden] = useState(() => { try { return sessionStorage.getItem('vanitype.btTipHidden') === '1'; } catch { return false; } });
+  const checkMic = () => bluetoothMicInUse().then((bt) => { if (bt !== null) setBtMic(bt); });
+  // talking (or waiting) but no words come back: too noisy to make them out
+  const [cantHear, setCantHear] = useState(false);
+  const heardWords = (s) => { s.voiceAt = voiceMs(); s.unheardStalls = 0; setCantHear(false); };
   const [result, setResult] = useState(null);
   const [panel, setPanel] = useState(null);
   const [importer, setImporter] = useState(false);
@@ -112,6 +145,7 @@ export default function App() {
   const [demoOn, setDemoOn] = useState(!speechSupported || EMBEDDED);
   const [hintPos, setHintPos] = useState(null);
   const [narrow, setNarrow] = useState(() => window.innerWidth < 640);
+  const [offline, setOffline] = useState(() => { try { return navigator.onLine === false; } catch { return false; } });
   const levelRef = useRef(0);
   const recRef = useRef(null);
   const demoRef = useRef(null);
@@ -122,13 +156,17 @@ export default function App() {
   const H = useRef({}); // latest handlers, so long-lived callbacks never go stale
 
   useMicLevel(levelRef, phase === 'reading' && !S.current?.demo && micState !== 'idle');
+  // ?debug: the live reading session, for bug reports and browser tests
+  if (DEBUG) window.__vani = S;
 
   useEffect(() => {
     const v = () => force();
     try { window.speechSynthesis?.addEventListener('voiceschanged', v); } catch { /* ignore */ }
     const r = () => setNarrow(window.innerWidth < 640);
     window.addEventListener('resize', r);
-    return () => { try { window.speechSynthesis?.removeEventListener('voiceschanged', v); } catch { /* ignore */ } window.removeEventListener('resize', r); };
+    const net = () => setOffline(navigator.onLine === false);
+    window.addEventListener('online', net); window.addEventListener('offline', net);
+    return () => { try { window.speechSynthesis?.removeEventListener('voiceschanged', v); } catch { /* ignore */ } window.removeEventListener('resize', r); window.removeEventListener('online', net); window.removeEventListener('offline', net); };
   }, []);
 
   const lookup = useCallback((n) => {
@@ -144,6 +182,7 @@ export default function App() {
     demoRef.current?.abort(); demoRef.current = null;
     clearInterval(timerRef.current);
     stopSpeaking();
+    closeMic();
     setMicState('idle');
   };
 
@@ -156,11 +195,13 @@ export default function App() {
   H.current.start = (demo = demoOn) => {
     unlockAudio();
     if (!demo) primeSpeech(); // lets later coach speech play even though it is not triggered by a click
+    primeCloud(passage.lang); // the same for the online voice (no voice in this browser for the language)
     setMicError('');
     if (!demo && !speechSupported) { setMicError(micErrorMessage('unsupported')); return; }
     stopAll();
     const now = Date.now();
-    const s = { al: new Aligner(tokens, { strictness: settings.strictness, now }), demo, t0: now, first: null, hintMs: 0, hintAt: null, samples: [], marks: [], lastSample: 0, ended: false };
+    const s = { al: new Aligner(tokens, { strictness: settings.strictness, now, quietMisreads: IOS && !demo }), demo, t0: now, first: null, hintMs: 0, hintAt: null, samples: [], marks: [], lastSample: 0, ended: false, voiceAt: voiceMs(), unheardStalls: 0, cloudTried: false };
+    setCantHear(false);
     S.current = s;
     setHint(null); setPreview(0); setHeard({ final: '', interim: '' }); setResult(null);
     setPhase('reading');
@@ -168,7 +209,7 @@ export default function App() {
       const ctrl = new AbortController();
       demoRef.current = ctrl;
       setMicState('listening');
-      const audible = settings.demoVoice && hasVoiceFor(passage.lang);
+      const audible = settings.demoVoice && canSpeak(passage.lang);
       const student = pickStudentVoice(passage.lang, settings.accent);
       // spoken inside the click, so the browser allows all the demo audio that follows
       const introDone = audible
@@ -182,54 +223,84 @@ export default function App() {
         isHintReady: () => !!hintRef.current?.ready, onLevel: (v) => { levelRef.current = v; },
       });
     } else {
-      const rec = new Recognizer({
-        lang: SR_LANG[passage.lang] || 'en-IN',
-        onFinal: (w) => H.current.onFinal(w),
-        onInterim: (w) => H.current.onInterim(w),
-        onState: (st) => setMicState(st === 'idle' ? 'idle' : 'listening'),
-        onError: (code) => setMicError(micErrorMessage(code)),
+      // Before listening: is the on-device engine ready for this language (no
+      // network round trip), and open the cleaned mic stream the recogniser
+      // will listen to. Both are quick once permission is given; either one
+      // failing just means cloud recognition / the raw microphone, as before.
+      const lang = SR_LANG[passage.lang] || 'en-IN';
+      setMicState('starting');
+      Promise.all([
+        settings.engine !== 'cloud' ? localStatus(lang) : 'off',
+        // a mic prompt left unanswered must not hold up listening forever
+        wantMic() ? Promise.race([openMic(), new Promise((res) => setTimeout(() => res(null), 10000))]) : null,
+      ]).then(([local]) => {
+        if (S.current !== s || s.ended) {
+          // stopped while getting ready: release the mic unless a new live session took it
+          if (!S.current || S.current.ended || S.current.demo) closeMic();
+          return;
+        }
+        // one-time language-pack download in the background: on-device from the next reading
+        if (local === 'downloadable' && !ANDROID && !navigator.connection?.saveData) installLocal(lang);
+        const rec = new Recognizer({
+          lang,
+          local: local === 'available',
+          phrases: biasPhrases(tokens, settings.strictness === 'strict'),
+          track: wantTrackInput() ? micTrack : null,
+          onFinal: (w, _text, alts) => H.current.onFinal(w, alts),
+          onInterim: (w, _text, alts) => H.current.onInterim(w, alts),
+          onState: (st) => { setMicState(st === 'idle' ? 'idle' : 'listening'); if (st !== 'idle' && !s.micChecked) { s.micChecked = true; checkMic(); } },
+          onError: (code) => setMicError(micErrorMessage(code)),
+          // the mic was deaf between sessions (Android: after almost every phrase)
+          onRestart: (gapMs) => { if (S.current === s && !s.ended && !s.hintMuted) s.al.noteGap(gapMs, Date.now()); },
+        });
+        recRef.current = rec;
+        rec.start();
       });
-      recRef.current = rec;
-      rec.start();
     }
     timerRef.current = setInterval(() => H.current.tick(), 250);
   };
 
-  // Live results arrive many times a second; handle at most one per frame.
-  H.current.onInterim = (words) => {
+  // Match on every result event, interim or final, so the pointer keeps up
+  // with the voice. The aligner is cheap and React batches the state updates.
+  H.current.onInterim = (words, alts) => {
     const s = S.current;
-    if (!s || s.ended || s.hintMuted || (!s.demo && isSpeaking())) return;
+    if (!s || s.ended) return;
+    if (s.hintMuted || (!s.demo && isSpeaking())) {
+      // nothing to hear while we talk, but an empty result still means the
+      // utterance in progress was dropped: let the engine forget it (PR #1)
+      if (!words.length) { s.interimActive = false; s.al.interim([], Date.now()); }
+      return;
+    }
     const now = Date.now();
-    if (words.length) { if (!s.first) s.first = now; s.interimAt = now; levelRef.current = Math.max(levelRef.current, 0.75); }
+    const t0 = performance.now();
+    if (words.length) { if (!s.first) s.first = now; s.interimAt = now; heardWords(s); levelRef.current = Math.max(levelRef.current, 0.75); if (DEBUG) sample(s, 'voiceToWords', takeVoiceOnset(), t0); }
     s.interimActive = words.length > 0;
-    s.liveWords = words;
-    if (s.liveFrame) return;
-    s.liveFrame = requestAnimationFrame(() => {
-      s.liveFrame = 0;
-      if (S.current !== s || s.ended) return;
-      const w = s.liveWords || [];
-      const r = s.al.interim(w, Date.now());
-      setPreview(r.preview);
-      setLiveErr(r.error);
-      if (settings.showHeard) setHeard((h) => (h.interim === w.join(' ') ? h : { ...h, interim: w.join(' ') }));
-      if (r.events.length) { H.current.handle(r.events); force(); } else if (r.committed) force();
-    });
+    const r = s.al.interim(words, now, alts);
+    setPreview(r.preview);
+    setLiveErr(r.error);
+    if (settings.showHeard) { const shown = words.join(' '); setHeard((h) => (h.interim === shown ? h : { ...h, interim: shown })); }
+    if (r.events.length) { H.current.handle(r.events); force(); } else if (r.committed) force();
+    if (DEBUG) sample(s, 'appMs', t0, performance.now());
   };
 
-  H.current.onFinal = (words) => {
+  H.current.onFinal = (words, alts) => {
     const s = S.current;
     if (!s || s.ended || s.hintMuted || (!s.demo && isSpeaking())) return;
     const now = Date.now();
+    const t0 = performance.now();
+    if (DEBUG) sample(s, 'voiceToWords', takeVoiceOnset(), t0);
     if (!s.first) s.first = now - words.length * 380;
+    if (words.length) heardWords(s);
     s.interimActive = false;
-    if (s.liveFrame) { cancelAnimationFrame(s.liveFrame); s.liveFrame = 0; }
     levelRef.current = 0.9;
-    const evs = s.al.final(words, now);
+    const evs = s.al.final(words, now, alts);
     setPreview(0);
     setLiveErr(null);
     if (settings.showHeard) setHeard((h) => ({ final: `${h.final} ${words.join(' ')}`.trim().split(' ').slice(-12).join(' '), interim: '' }));
+    if (DEBUG) { const f = (s.debug ??= {}).finals ??= []; f.push(words.join(' ')); if (f.length > 40) f.shift(); }
     H.current.handle(evs);
     force();
+    if (DEBUG) sample(s, 'appMs', t0, performance.now());
   };
 
   H.current.handle = (evs) => {
@@ -251,8 +322,8 @@ export default function App() {
     const now = Date.now();
     s.hintMuted = true; // ignore leftover words until the coach has said the word
     setLiveErr(null); setPreview(0);
-    if (s.liveFrame) { cancelAnimationFrame(s.liveFrame); s.liveFrame = 0; }
     s.hintAt = now;
+    if (ev.reason === 'stalled') s.unheardStalls = (s.unheardStalls || 0) + 1;
     s.marks.push(activeSec(s, now));
     const tok = tokens[ev.index];
     setHint({ ...ev, attempts: 0, ready: false, word: clean(tok.display) });
@@ -311,7 +382,24 @@ export default function App() {
     const now = Date.now();
     if (s.al.mode === 'read') {
       const interimActive = s.interimActive && now - (s.interimAt || 0) < 1500;
-      const ev = s.al.tick(now, { stallMs: settings.stallSec * 1000, interimActive });
+      let stallMs = settings.stallSec * 1000;
+      if (!s.demo) {
+        // The mic hears a voice, the recogniser returns no words (a noisy bus
+        // or classroom): try the cloud engine once, then say so. Never march a
+        // "stalled" card over word after word that is being read unheard.
+        const unheardVoice = voiceMs() - s.voiceAt;
+        if (unheardVoice >= 4000) {
+          if (!s.cloudTried) {
+            s.cloudTried = true;
+            s.cloudFrom = recRef.current?.useCloud() ? voiceMs() : -Infinity; // already on cloud: say so now
+          } else if (voiceMs() - Math.max(s.voiceAt, s.cloudFrom) >= 4000 && !cantHear) setCantHear(true);
+        }
+        if (unheardVoice >= 1500 || s.unheardStalls >= 1) {
+          if (s.unheardStalls >= 1 && now - s.al.lastProgress >= stallMs && !cantHear) setCantHear(true);
+          stallMs = 0;
+        }
+      }
+      const ev = s.al.tick(now, { stallMs, interimActive });
       if (ev) { H.current.handle([ev]); force(); }
     }
     const a = activeSec(s, now);
@@ -332,7 +420,7 @@ export default function App() {
     setHint(null); setPreview(0);
     const st = s.al.stats();
     const secs = Math.max(1, (now - (s.first || s.t0) - s.hintMs) / 1000);
-    s.base = { wpm: Math.round((st.passed / secs) * 60), accuracy: st.accuracy, stats: st, timeSec: secs, tricky: s.al.trickyWords(), samples: s.samples, marks: s.marks, demo: s.demo, reason };
+    s.base = { wpm: Math.round((st.passed / secs) * 60), wcpm: calcWcpm(st.correct, secs), accuracy: st.accuracy, stats: st, timeSec: secs, tricky: s.al.trickyWords(), samples: s.samples, marks: s.marks, demo: s.demo, reason };
     const enough = st.reached >= Math.min(st.total, Math.max(8, st.total * 0.7));
     if (enough && !passage.noCheck) setPhase('quiz'); else H.current.complete(null);
     force();
@@ -345,7 +433,7 @@ export default function App() {
     setResult(r);
     setPhase('results');
     setData((d) => {
-      const n = store.recordSession(d, { at: Date.now(), passageId: passage.id, lang: passage.lang, hintLang, wpm: r.wpm, accuracy: r.accuracy, comp: comp ? comp.correct / comp.total : null, demo: s.demo, tricky: r.tricky.map((x) => ({ norm: x.norm, word: x.word, outcome: x.outcome })) });
+      const n = store.recordSession(d, { at: Date.now(), studentId: d.activeStudent || null, passageId: passage.id, lang: passage.lang, hintLang, wpm: r.wpm, wcpm: r.wcpm, accuracy: r.accuracy, comp: comp ? comp.correct / comp.total : null, demo: s.demo, tricky: r.tricky.map((x) => ({ norm: x.norm, word: x.word, outcome: x.outcome })) });
       store.save(n);
       return n;
     });
@@ -444,6 +532,14 @@ export default function App() {
   }, [hint?.index, narrow]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => () => stopAll(), []); // eslint-disable-line react-hooks/exhaustive-deps
+  // headset connected or taken off mid-reading: check the mic again
+  useEffect(() => {
+    const md = navigator.mediaDevices;
+    if (!md?.addEventListener) return undefined;
+    const onChange = () => { const s = S.current; if (s && !s.ended && !s.demo) checkMic(); };
+    md.addEventListener('devicechange', onChange);
+    return () => md.removeEventListener('devicechange', onChange);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     try { if ((location.hash === '#read') !== (view === 'read')) history.replaceState(null, '', view === 'read' ? '#read' : location.pathname + location.search); } catch { /* sandboxed */ }
     window.scrollTo({ top: 0 });
@@ -507,6 +603,7 @@ export default function App() {
           ) : (
             <nav className="ml-auto flex items-center gap-1">
               <button className="btn-icon w-auto gap-2 px-3 text-[13px] font-medium" onClick={() => { reset(); setView('home'); }}><ArrowLeft size={17} /><span className="hidden sm:inline">Home</span></button>
+              <button className="btn-icon w-auto gap-2 px-3 text-[13px] font-medium" onClick={() => setPanel('class')} aria-label="Class mode: choose who is reading" title="Class mode"><Users size={18} /><span className="max-w-[8rem] truncate">{student ? student.name : 'Class'}</span></button>
               <button className="btn-icon" onClick={() => setPanel('library')} aria-label="Reading library" title="Library"><BookOpen size={19} /></button>
               <button className="btn-icon" onClick={() => setPanel('progress')} aria-label="Your progress" title="Progress"><BarChart3 size={19} /></button>
               <button className="btn-icon" onClick={() => setPanel('settings')} aria-label="Settings" title="Settings"><Settings2 size={19} /></button>
@@ -518,7 +615,7 @@ export default function App() {
 
       {view === 'home' && (
         <main className="flex-1">
-          <Landing onStart={(id) => goRead(typeof id === 'string' ? id : null)} onDemo={() => goRead('c7-photo', { demo: true })} onImport={goImport}
+          <Landing onStart={(id) => goRead(typeof id === 'string' ? id : null)} onDemo={() => goRead('c7-photo', { demo: true })} onImport={goImport} onClass={() => { goRead(); setPanel('class'); }}
             lastSession={[...data.history].reverse().find((h) => !h.demo) || data.history[data.history.length - 1]} />
         </main>
       )}
@@ -553,14 +650,38 @@ export default function App() {
         )}
       </div>
 
-      {(!speechSupported || EMBEDDED || micError || (NO_PERSIST_MIC && !demoOn)) && phase !== 'results' && (
+      {(!speechSupported || EMBEDDED || micError || offline || (NO_PERSIST_MIC && !demoOn)) && phase !== 'results' && (
         <div className="mx-auto mt-4 w-full max-w-6xl px-4 sm:px-8">
           <div className="flex flex-wrap items-center gap-3 border border-ochre/50 bg-ochre/5 px-4 py-2.5 text-[13px] text-text">
             <AlertTriangle size={16} className="shrink-0 text-ochre" />
             <span className="min-w-0 flex-1">
-              {micError || (!speechSupported ? micErrorMessage('unsupported') : EMBEDDED ? 'You are viewing an embedded preview, which blocks the microphone. Demo Mode is on. Open the deployed site for live voice reading.' : 'You opened VaniType straight from a file, so Chrome cannot remember the microphone permission and may ask again during a session. For smooth reading, put it online: drag the file onto app.netlify.com/drop (about a minute) and open that https link.')}
+              {micError || (!speechSupported ? micErrorMessage('unsupported') : EMBEDDED ? 'You are viewing an embedded preview, which blocks the microphone. Demo Mode is on. Open the deployed site for live voice reading.' : offline ? 'You are offline. The library, Demo Mode, hints, class records and progress all still work. Live listening needs a connection on most phones, so turn on Demo Mode or reconnect.' : 'You opened VaniType straight from a file, so Chrome cannot remember the microphone permission and may ask again during a session. For smooth reading, put it online: drag the file onto app.netlify.com/drop (about a minute) and open that https link.')}
             </span>
             {!demoOn && <button onClick={() => setDemoOn(true)} className="pill text-amber"><Wand2 size={14} />turn on demo mode</button>}
+          </div>
+        </div>
+      )}
+
+      {cantHear && phase === 'reading' && !demoOn && (
+        <div className="mx-auto mt-4 w-full max-w-6xl px-4 sm:px-8" role="status" aria-label="Cannot hear the words">
+          <div className="flex items-start gap-3 border border-ochre/50 bg-ochre/5 px-4 py-2.5 text-[13px] text-text">
+            <Mic size={16} className="mt-0.5 shrink-0 text-ochre" />
+            <span className="min-w-0 flex-1">
+              I can't make out the words right now. If it is noisy here, sit closer to the microphone or move somewhere quieter. Your place is kept: carry on reading.
+            </span>
+          </div>
+        </div>
+      )}
+
+      {btMic && !btTipHidden && !demoOn && phase !== 'results' && (
+        <div className="mx-auto mt-4 w-full max-w-6xl px-4 sm:px-8" role="status" aria-label="Microphone tip">
+          <div className="flex items-start gap-3 border border-line bg-panel px-4 py-2.5 text-[13px] text-text">
+            <Headphones size={16} className="mt-0.5 shrink-0 text-ochre" />
+            <span className="min-w-0 flex-1">
+              You are using a Bluetooth headset microphone (like AirPods). Headsets send your voice at phone-call quality, so words get misheard.
+              For better results, use the built-in microphone: on a laptop, choose it under Sound settings, Input; on a phone, read without the headset.
+            </span>
+            <button onClick={() => { setBtTipHidden(true); try { sessionStorage.setItem('vanitype.btTipHidden', '1'); } catch { /* ignore */ } }} className="btn-icon shrink-0" aria-label="Dismiss microphone tip"><X size={16} /></button>
           </div>
         </div>
       )}
@@ -589,7 +710,7 @@ export default function App() {
               {hint && hintTok && (
                 <HintCard word={hint.word} entry={hintEntry} online={hintEntry?.online} passageLang={passage.lang} hintLang={hintLang} hint={hint}
                   onReplay={() => H.current.playWord(0.85)} onSlow={() => H.current.playWord(0.55)} onSkip={() => H.current.skip()}
-                  canSpeakMeaning={!!meaningForVoice && hintLang !== 'en' && hasVoiceFor(hintLang)} onSpeakMeaning={() => H.current.speakMeaning(meaningForVoice)}
+                  canSpeakMeaning={!!meaningForVoice && hintLang !== 'en' && canSpeak(hintLang)} onSpeakMeaning={() => H.current.speakMeaning(meaningForVoice)}
                   sheet={narrow} style={!narrow && hintPos ? { left: hintPos.left, top: hintPos.top } : undefined} />
               )}
             </div>
@@ -630,7 +751,7 @@ export default function App() {
         {phase === 'results' && result && (
           <Results result={result} passage={passage} tokens={tokens} status={S.current?.al.status || []} hintLang={hintLang} lookup={lookup}
             onSpeak={(w) => speak(w, { lang: passage.lang, accent: settings.accent })}
-            onRetry={() => H.current.start(S.current?.demo ?? demoOn)} onNext={nextChapter} onPractice={() => practise(result.tricky.map((x) => x.word))} />
+            onRetry={() => H.current.start(S.current?.demo ?? demoOn)} onNext={nextChapter} onPractice={() => practise(result.tricky.map((x) => x.word))} student={student} />
         )}
       </main>
 
@@ -648,10 +769,15 @@ export default function App() {
       </footer>
 
       {panel === 'library' && <LibraryPanel current={passage.id} onPick={(id) => { const p = PASSAGES.find((x) => x.id === id); pick(id, p?.band); }} onClose={() => setPanel(null)} />}
-      {panel === 'settings' && <SettingsPanel settings={settings} set={setSettings} onClose={() => setPanel(null)} voicesInfo={`${voiceCount} total · Indian English ${getVoices().some((v) => /en[-_]IN/i.test(v.lang)) ? 'yes' : 'no'} · Hindi ${hasVoiceFor('hi') ? 'yes' : 'no'} · Kannada ${hasVoiceFor('kn') ? 'yes' : 'no'} · Tamil ${hasVoiceFor('ta') ? 'yes' : 'no'} · Bengali ${hasVoiceFor('bn') ? 'yes' : 'no'}`}
+      {panel === 'settings' && <SettingsPanel settings={settings} set={setSettings} onClose={() => setPanel(null)} voicesInfo={`${voiceCount} total · Indian English ${getVoices().some((v) => /en[-_]IN/i.test(v.lang)) ? 'yes' : 'no'} · ${VOICE_LANGS.map(([l, name]) => `${name} ${hasVoiceFor(l) ? 'yes' : cloudVoiceFor(l) ? 'online' : 'no'}`).join(' · ')}`}
         onReset={() => setData((d) => { const n = { ...d, history: [], words: {}, days: [] }; store.save(n); return n; })} />}
-      {panel === 'progress' && <ProgressPanel data={data} onClose={() => setPanel(null)} onPracticeWords={practise} />}
+      {panel === 'progress' && <ProgressPanel data={student ? { ...data, history: data.history.filter((h) => h.studentId === student.id) } : data} onClose={() => setPanel(null)} onPracticeWords={practise} />}
+      {panel === 'class' && <ClassPanel data={data} onClose={() => setPanel(null)}
+        onAdd={(name, grade) => updateData((d) => addStudent(d, name, grade))}
+        onRemove={(id) => updateData((d) => removeStudent(d, id))}
+        onSelect={(id) => updateData((d) => ({ ...d, activeStudent: id }))} />}
       {panel === 'about' && <AboutPanel onClose={() => setPanel(null)} />}
+      {DEBUG && view === 'read' && <DebugHud recRef={recRef} sessionRef={S} lang={SR_LANG[passage.lang] || 'en-IN'} />}
     </div>
   );
 }

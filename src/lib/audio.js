@@ -50,13 +50,19 @@ export function softChime(enabled = true) {
 }
 
 // ── text-to-speech ─────────────────────────────────────────────────────────
-export const TTS_LANG = { en: 'en-IN', hi: 'hi-IN', kn: 'kn-IN', ta: 'ta-IN', bn: 'bn-IN' };
+export const TTS_LANG = { en: 'en-IN', hi: 'hi-IN', kn: 'kn-IN', ta: 'ta-IN', bn: 'bn-IN', mr: 'mr-IN', te: 'te-IN', gu: 'gu-IN' };
 
 export function getVoices() {
   try { return window.speechSynthesis?.getVoices() || []; } catch { return []; }
 }
 
-const byLang = (voices, re) => voices.filter((v) => re.test(String(v.lang).replace('_', '-')));
+// Apple's novelty and robotic voices (iPhone, iPad, Mac): never a reader
+const NOVELTY = /^(albert|bad news|bahh|bells|boing|bubbles|cellos|good news|jester|organ|pipe organ|superstar|trinoids|whisper|wobble|zarvox|deranged|hysterical|ralph|fred|junior|kathy|princess|eddy|flo|grandma|grandpa|reed|rocko|sandy|shelley)\b/i;
+const byLang = (voices, re) => {
+  const all = voices.filter((v) => re.test(String(v.lang).replace('_', '-')));
+  const real = all.filter((v) => !NOVELTY.test(v.name));
+  return real.length ? real : all;
+};
 
 // The coach: a clear voice, Indian English when available.
 export function pickVoice(lang = 'en', accent = 'indian') {
@@ -81,17 +87,124 @@ export function pickStudentVoice(lang = 'en', accent = 'indian') {
   const voices = getVoices();
   const pool = lang === 'en' ? byLang(voices, /^en/i) : byLang(voices, new RegExp(`^${lang}`, 'i'));
   const other = pool.filter((v) => v.name !== coach.name);
-  const pick = other.find((v) => /en-IN|india|female|heera|neerja|swara/i.test(`${v.lang} ${v.name}`)) || other[0];
+  const pick = other.find((v) => /en-IN|india|female|heera|neerja|swara|veena|isha|lekha|samantha|karen|moira|tessa/i.test(`${v.lang} ${v.name}`)) || other[0];
   return pick ? { voice: pick, pitch: 1.1 } : { voice: coach, pitch: 1.3 };
 }
 
-export const hasVoiceFor = (lang) => {
-  const v = pickVoice(lang);
-  return !!v && (lang === 'en' || String(v.lang).toLowerCase().startsWith(lang));
-};
+export const hasVoiceFor = (lang) => localVoiceFits(pickVoice(lang), lang);
+// a voice to read this language aloud: the browser's own, or the online one
+export const canSpeak = (lang) => hasVoiceFor(lang) || cloudVoiceFor(lang);
 
 let speakingUntil = 0;
 export const isSpeaking = () => Date.now() < speakingUntil;
+
+// ── online voice ───────────────────────────────────────────────────────────
+// Chrome on Windows (and many Macs) has voices for English and Hindi only, so
+// a Kannada, Tamil, Telugu, Bengali, Marathi or Gujarati passage would be read
+// in silence. For those, the audio comes from Google Translate's speech link,
+// played in an <audio> element. It is unofficial: it needs the internet, and
+// after a few failures in a row it is left alone (the browser's own voices,
+// where they exist, are always used first). index.html sends no referrer.
+const CLOUD_LANGS = new Set(['hi', 'bn', 'gu', 'kn', 'ml', 'mr', 'pa', 'ta', 'te', 'ur']);
+const CLOUD_MAX = 180; // characters per request; the link refuses long text
+const SILENT = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=';
+let player = null; // one element, started inside a tap and reused: iOS plays only that
+let cloudFails = 0;
+let cloudSeq = 0;
+let cloudEnd = null; // ends the online speech in progress
+export const cloudUrl = (lang, q) => `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${lang}&q=${encodeURIComponent(q)}`;
+export const cloudVoiceFor = (lang) => CLOUD_LANGS.has(lang) && typeof Audio !== 'undefined' && cloudFails < 3
+  && (typeof navigator === 'undefined' || navigator.onLine !== false);
+const localVoiceFits = (v, lang) => !!v && (lang === 'en' || String(v.lang).toLowerCase().startsWith(lang));
+// an empty voice list is one not loaded yet (iPhone): the browser then picks by
+// language itself, and iPhones, Android and Macs all have Hindi
+const useCloud = (v, lang) => lang !== 'en' && !localVoiceFits(v, lang) && cloudVoiceFor(lang) && getVoices().length > 0;
+
+// what spoke recently, for the debug overlay
+const spoken = [];
+export const speechLog = () => spoken.slice();
+const logSpeech = (text, engine, v, lang) => {
+  spoken.push({ text: text.slice(0, 32), engine, voice: v ? `${v.name} (${v.lang})` : engine === 'online' ? `google ${lang}` : `browser default ${TTS_LANG[lang] || lang}` });
+  if (spoken.length > 12) spoken.shift();
+};
+
+// split at sentence and clause ends, then at spaces, into pieces the link takes
+export function cloudChunks(text, max = CLOUD_MAX) {
+  const out = [];
+  for (const part of String(text).split(/(?<=[.!?।॥;,:])\s+/)) {
+    let rest = part.trim();
+    while (rest.length > max) {
+      let cut = rest.lastIndexOf(' ', max);
+      if (cut < max / 3) cut = max;
+      out.push(rest.slice(0, cut).trim());
+      rest = rest.slice(cut).trim();
+    }
+    if (!rest) continue;
+    if (out.length && out[out.length - 1].length + 1 + rest.length <= max) out[out.length - 1] += ` ${rest}`;
+    else out.push(rest);
+  }
+  return out;
+}
+
+// Inside a tap: lets the online voice play later on iPhone and iPad.
+export function primeCloud(lang) {
+  if (hasVoiceFor(lang) || !cloudVoiceFor(lang)) return;
+  try {
+    player ??= new Audio();
+    player.src = SILENT;
+    player.play()?.catch?.(() => {});
+  } catch { /* ignore */ }
+}
+
+function stopCloud() {
+  cloudSeq++;
+  try { if (player && !player.paused) player.pause(); } catch { /* ignore */ }
+  const e = cloudEnd;
+  cloudEnd = null;
+  e?.(false);
+}
+
+function speakCloud(str, lang, { rate, volume, onStart, finish }) {
+  const seq = ++cloudSeq;
+  const parts = cloudChunks(str);
+  const a = (player ??= new Audio());
+  let k = 0, started = false, watchdog = null;
+  let over = false;
+  const end = (ok) => {
+    if (over) return;
+    over = true;
+    if (cloudEnd === end) cloudEnd = null;
+    clearTimeout(watchdog);
+    a.onended = a.onerror = a.onplaying = null;
+    if (seq !== cloudSeq) return finish(false); // stopped, or newer speech took over
+    if (ok) cloudFails = 0; else cloudFails++;
+    a.onended = a.onerror = a.onplaying = null;
+    finish(ok);
+  };
+  const next = () => {
+    if (seq !== cloudSeq) return end(false);
+    if (k >= parts.length) return end(true);
+    const q = parts[k++];
+    clearTimeout(watchdog);
+    watchdog = setTimeout(() => { try { a.pause(); } catch { /* ignore */ } end(false); }, 8000 + q.length * 150 / rate);
+    speakingUntil = Date.now() + 8000; // keep the mic deaf while it loads and plays
+    try {
+      a.src = cloudUrl(lang, q);
+      a.playbackRate = Math.min(2, Math.max(0.5, rate));
+      a.volume = volume;
+      a.play()?.catch?.(() => end(false));
+    } catch { end(false); }
+  };
+  a.onplaying = () => {
+    if (!started) { started = true; onStart?.(); }
+    const left = Number.isFinite(a.duration) ? (a.duration - a.currentTime) * 1000 / a.playbackRate : 3000;
+    speakingUntil = Date.now() + left + 600;
+  };
+  a.onended = next;
+  a.onerror = () => end(false);
+  cloudEnd = end;
+  next();
+}
 const alive = new Set(); // Chrome can garbage-collect an utterance mid-speech and never fire onend
 
 // Speak text. Resolves when speech ends, or after a safety timeout (some
@@ -100,7 +213,9 @@ const alive = new Set(); // Chrome can garbage-collect an utterance mid-speech a
 export function speak(text, { lang = 'en', accent = 'indian', rate = 0.9, pitch = 1, voice, volume = 1, onWord, onStart } = {}) {
   return new Promise((resolve) => {
     const synth = window.speechSynthesis;
-    const str = String(text || '').trim();
+    let str = String(text || '').trim();
+    // a lone "a" is read as the letter ("ay"); as a word it is the weak "uh"
+    if (/^en/.test(lang) && /^a[.,;:!?'"”’)]*$/i.test(str)) str = 'uh';
     const est = Math.min(15000, 600 + str.length * 70 / rate);
     let done = false;
     let u = null;
@@ -111,11 +226,21 @@ export function speak(text, { lang = 'en', accent = 'indian', rate = 0.9, pitch 
       speakingUntil = Date.now() + 300;
       resolve(ok);
     };
-    if (!str || !synth || typeof SpeechSynthesisUtterance === 'undefined') { setTimeout(() => finish(false), 300); return; }
+    if (!str) { setTimeout(() => finish(false), 300); return; }
+    stopCloud();
+    const local = voice !== undefined ? voice : pickVoice(lang, accent);
+    if (useCloud(local, lang)) {
+      logSpeech(str, 'online', null, lang);
+      if (synth?.speaking || synth?.pending) synth.cancel();
+      speakCloud(str, lang, { rate, volume, onStart, finish });
+      return;
+    }
+    if (!synth || typeof SpeechSynthesisUtterance === 'undefined') { setTimeout(() => finish(false), 300); return; }
+    logSpeech(str, 'browser', local, lang);
     const go = () => {
       try {
         u = new SpeechSynthesisUtterance(str);
-        const v = voice !== undefined ? voice : pickVoice(lang, accent);
+        const v = local;
         if (v) u.voice = v;
         u.lang = v?.lang || TTS_LANG[lang] || 'en-IN';
         u.rate = rate; u.pitch = pitch; u.volume = volume;
@@ -149,6 +274,7 @@ export function primeSpeech() {
 }
 
 export function stopSpeaking() {
+  stopCloud();
   try { window.speechSynthesis?.cancel(); } catch { /* ignore */ }
   speakingUntil = 0;
 }

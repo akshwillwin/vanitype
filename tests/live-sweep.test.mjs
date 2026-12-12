@@ -48,3 +48,4 @@ for (const mode of ['clean', 'accent']) {
   }
 }
 console.log(bad ? `\n${bad} PROBLEMS` : '\nNO FALSE CORRECTIONS IN ANY PASSAGE (clean + accent)');
+process.exitCode = bad ? 1 : 0;
